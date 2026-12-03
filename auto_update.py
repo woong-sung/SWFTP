@@ -130,6 +130,7 @@ try {{
         }} catch {{ Start-Sleep -Milliseconds 1000 }}
     }}
     if (-not $replaced) {{ throw 'Executable replacement failed' }}
+    Remove-Item -LiteralPath ($target + '.previous') -Force -ErrorAction SilentlyContinue
     {"Start-Process -FilePath $target -WorkingDirectory (Split-Path -LiteralPath $target)" if restart else ""}
 }} catch {{
     $_ | Out-String | Set-Content -LiteralPath ($source + '.log')

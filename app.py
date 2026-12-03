@@ -19,7 +19,10 @@ import paramiko
 from sftp_encoding import EncodingSFTPClient
 from ftp_client import FTPClient
 from oz_client import OZClient, OZ_PROTOCOL, normalize_server_url
-from file_operations import delete_local_item, delete_remote_item, upload_directory
+from file_operations import (
+    delete_local_item, delete_remote_item, download_directory, upload_directory,
+    validate_download_name,
+)
 from ssh_terminal import SSHTerminalWidget
 from app_version import APP_VERSION
 from auto_update import UpdateWorker, install_on_exit
@@ -649,16 +652,10 @@ class FileTableWidget(QTableWidget):
                         if os.path.isdir(local_path):
                             target_dir = local_path
 
-                selected_rows = set(idx.row() for idx in source.selectedIndexes())
-                filenames = []
-                for row in selected_rows:
-                    item = source.item(row, 0)
-                    if item:
-                        filename, is_dir = item.data(Qt.ItemDataRole.UserRole)
-                        if not is_dir:
-                            filenames.append(filename)
-                if filenames:
-                    self.parent_app.download_multiple_files(filenames, target_dir, delete_source=is_move)
+                items = [source.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                         for row in source.selected_file_rows()]
+                if items:
+                    self.parent_app.download_multiple_files(items, target_dir, delete_source=is_move)
                 event.acceptProposedAction()
 
 def is_text_file(filename):
@@ -668,16 +665,17 @@ def is_text_file(filename):
 
 
 class SingleFileTransferWorker(QThread):
-    progress_signal = pyqtSignal(int, int, float)  # transferred, total, speed (bytes/sec)
+    progress_signal = pyqtSignal(object, object, float)  # bytes can exceed Qt's 32-bit int
     finished_signal = pyqtSignal(bool, str)        # success, error_message
 
-    def __init__(self, sftp_client, direction, source, dest, size):
+    def __init__(self, sftp_client, direction, source, dest, size, *, is_directory=False):
         super().__init__()
         self.sftp_client = sftp_client
         self.direction = direction  # "upload" or "download"
         self.source = source
         self.dest = dest
         self.size = size
+        self.is_directory = is_directory
         self.is_cancelled = False
         self.last_time = datetime.datetime.now()
         self.last_bytes = 0
@@ -703,6 +701,9 @@ class SingleFileTransferWorker(QThread):
                                      self.progress_callback, lambda: self.is_cancelled)
                 else:
                     self.sftp_client.put(self.source, self.dest, callback=self.progress_callback)
+            elif self.is_directory:
+                download_directory(self.sftp_client, self.source, self.dest,
+                                   self.progress_callback, lambda: self.is_cancelled)
             else:
                 self.sftp_client.get(self.source, self.dest, callback=self.progress_callback)
             
@@ -1140,7 +1141,7 @@ class SFTPClientApp(QMainWindow):
         self.pending_auto_uploads = set()
 
         # Clipboard property for Copy/Cut/Paste
-        self.app_clipboard = None  # Struct: {"action": "copy"|"cut", "source_is_remote": bool, "paths": []}
+        self.app_clipboard = None
 
         # Folder Bookmarks Config
         self.folder_bookmarks_file = os.path.join(os.path.expanduser("~"), "sftp_folder_bookmarks.json")
@@ -2079,21 +2080,28 @@ class SFTPClientApp(QMainWindow):
             except Exception as e:
                 self.log_message(f"Error reading local file size: {e}")
 
-    def download_multiple_files(self, filenames, target_dir, delete_source=False):
+    def download_multiple_files(self, items, target_dir, delete_source=False, *, source_dir=None):
         if not self.sftp_client:
             return
-            
-        for fname in filenames:
-            rpath = self.current_remote_dir.rstrip('/') + "/" + fname
-            lpath = os.path.join(target_dir, fname)
-            
-            size = 0
-            if hasattr(self, 'last_remote_files'):
-                for f in self.last_remote_files:
-                    if f["name"] == fname:
-                        size = f["size"]
-                        break
-            self.add_to_transfer_queue("download", rpath, lpath, size)
+
+        source_dir = source_dir or self.current_remote_dir
+        sizes = {entry["name"]: entry["size"] for entry in self.last_remote_files
+                 if source_dir == self.current_remote_dir}
+        names = set()
+        for name, is_dir in items:
+            try:
+                validate_download_name(name)
+                local_name = os.path.normcase(name)
+                if local_name in names:
+                    raise ValueError(f"Conflicting local entry name: {name!r}")
+            except ValueError as error:
+                self.log_message(f"❌ Download failed: {error}")
+                self.status_bar.showMessage(str(error))
+                continue
+            names.add(local_name)
+            self.add_to_transfer_queue("download", posixpath.join(source_dir, name),
+                                       os.path.join(target_dir, name),
+                                       0 if is_dir else sizes.get(name, 0), is_directory=is_dir)
 
     def copy_local_files(self, paths, target_dir):
         copied = 0
@@ -2177,19 +2185,18 @@ class SFTPClientApp(QMainWindow):
             self.status_bar.showMessage(f"Cut {len(paths)} local items to clipboard.")
 
     def local_paste(self):
-        if not self.app_clipboard or not self.app_clipboard["paths"]:
+        if not self.app_clipboard:
             return
         
         src_is_remote = self.app_clipboard["source_is_remote"]
-        paths = self.app_clipboard["paths"]
         action = self.app_clipboard["action"]
 
         if src_is_remote:
-            # Remote -> Local (Download)
-            filenames = [os.path.basename(p) for p in paths]
-            self.download_multiple_files(filenames, self.current_local_dir, delete_source=(action == "cut"))
+            self.download_multiple_files(self.app_clipboard["items"], self.current_local_dir,
+                                         delete_source=(action == "cut"),
+                                         source_dir=self.app_clipboard["source_dir"])
         else:
-            # Local -> Local (Copy or Move)
+            paths = self.app_clipboard["paths"]
             if action == "copy":
                 self.copy_local_files(paths, self.current_local_dir)
             else:
@@ -2199,49 +2206,41 @@ class SFTPClientApp(QMainWindow):
             self.app_clipboard = None # Clear clipboard on cut-paste
 
     def remote_copy_selected(self):
-        selected_rows = self.remote_table.selected_file_rows()
-        paths = []
-        for r in selected_rows:
-            item = self.remote_table.item(r, 0)
-            if item:
-                filename, _ = item.data(Qt.ItemDataRole.UserRole)
-                paths.append(self.current_remote_dir.rstrip('/') + "/" + filename)
-        if paths:
-            self.app_clipboard = {"action": "copy", "source_is_remote": True, "paths": paths}
-            self.status_bar.showMessage(f"Copied {len(paths)} remote items to clipboard.")
+        self.set_remote_clipboard("copy")
 
     def remote_cut_selected(self):
         if isinstance(self.sftp_client, OZClient):
             QMessageBox.information(self, "OZ Report", "OZ 연결에서는 잘라내기·이동을 지원하지 않습니다. 복사를 사용해 주세요.")
             return
-        selected_rows = self.remote_table.selected_file_rows()
-        paths = []
-        for r in selected_rows:
-            item = self.remote_table.item(r, 0)
-            if item:
-                filename, _ = item.data(Qt.ItemDataRole.UserRole)
-                paths.append(self.current_remote_dir.rstrip('/') + "/" + filename)
-        if paths:
-            self.app_clipboard = {"action": "cut", "source_is_remote": True, "paths": paths}
-            self.status_bar.showMessage(f"Cut {len(paths)} remote items to clipboard.")
+        self.set_remote_clipboard("cut")
+
+    def set_remote_clipboard(self, action):
+        items = self.selected_remote_items()
+        if items:
+            self.app_clipboard = {"action": action, "source_is_remote": True,
+                                  "source_dir": self.current_remote_dir, "items": items}
+            verb = "Copied" if action == "copy" else "Cut"
+            self.status_bar.showMessage(f"{verb} {len(items)} remote items to clipboard.")
 
     def remote_paste(self):
-        if not self.app_clipboard or not self.app_clipboard["paths"]:
+        if not self.app_clipboard:
             return
         
         src_is_remote = self.app_clipboard["source_is_remote"]
-        paths = self.app_clipboard["paths"]
         action = self.app_clipboard["action"]
 
         if src_is_remote:
             # Remote -> Remote
+            paths = [posixpath.join(self.app_clipboard["source_dir"], name)
+                     for name, _ in self.app_clipboard["items"]]
             if action == "copy":
                 self.copy_remote_files(paths, self.current_remote_dir)
             else:
                 self.move_remote_files(paths, self.current_remote_dir)
         else:
             # Local -> Remote (Upload)
-            self.upload_multiple_files(paths, self.current_remote_dir, delete_source=(action == "cut"))
+            self.upload_multiple_files(self.app_clipboard["paths"], self.current_remote_dir,
+                                       delete_source=(action == "cut"))
 
         if action == "cut":
             self.app_clipboard = None
@@ -2608,11 +2607,12 @@ class SFTPClientApp(QMainWindow):
                  for row in self.local_table.selected_file_rows()]
         self.upload_multiple_files(paths, self.current_remote_dir)
 
+    def selected_remote_items(self):
+        return [self.remote_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                for row in self.remote_table.selected_file_rows()]
+
     def download_selected_files(self):
-        files = [self.remote_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                 for row in self.remote_table.selected_file_rows()]
-        self.download_multiple_files([name for name, is_dir in files if not is_dir],
-                                     self.current_local_dir)
+        self.download_multiple_files(self.selected_remote_items(), self.current_local_dir)
 
     def rename_local_item(self, path):
         old_name = os.path.basename(path)
@@ -2662,13 +2662,7 @@ class SFTPClientApp(QMainWindow):
 
     def download_file(self, row):
         name_item = self.remote_table.item(row, 0)
-        filename, is_dir = name_item.data(Qt.ItemDataRole.UserRole)
-
-        if is_dir:
-            QMessageBox.warning(self, "Not Supported", "Directory download is not supported in this version.")
-            return
-
-        self.download_multiple_files([filename], self.current_local_dir)
+        self.download_multiple_files([name_item.data(Qt.ItemDataRole.UserRole)], self.current_local_dir)
 
     def rename_remote_item(self, path, old_name):
         new_name, ok = QInputDialog.getText(self, "Rename", f"Rename '{old_name}' to:", text=old_name)
@@ -2974,7 +2968,7 @@ class SFTPClientApp(QMainWindow):
         self.cmd_worker.error_signal.connect(self.on_worker_error)
         self.start_worker(self.cmd_worker)
 
-    def add_to_transfer_queue(self, direction, source, dest, size):
+    def add_to_transfer_queue(self, direction, source, dest, size, *, is_directory=False):
         self.job_counter += 1
         job_id = self.job_counter
         job = {
@@ -2983,6 +2977,7 @@ class SFTPClientApp(QMainWindow):
             "source": source,
             "dest": dest,
             "size": size,
+            "is_directory": is_directory,
             "status": "Queued",
             "progress": 0,
             "speed": 0.0
@@ -3060,7 +3055,8 @@ class SFTPClientApp(QMainWindow):
             queued_job["direction"],
             queued_job["source"],
             queued_job["dest"],
-            queued_job["size"]
+            queued_job["size"],
+            is_directory=queued_job["is_directory"],
         )
         self.active_workers[job_id] = worker
         

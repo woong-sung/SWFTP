@@ -2,7 +2,7 @@
 
 Repository: https://github.com/woong-sung/SWFTP
 
-The Windows executable checks the latest stable Release when it starts. When a newer version is available, it asks for confirmation. On OK it downloads `SFTP_Client.exe`, verifies the GitHub asset SHA-256 digest and size, waits for active operations to finish, then closes, installs and automatically restarts the application. Cancel skips the update for this launch. Active transfers retain the existing close protection. The old executable is saved as `SFTP_Client.exe.previous`. Startup continues normally if the update check fails.
+The Windows executable checks the latest stable Release when it starts. When a newer version is available, it asks for confirmation. On OK it downloads `SFTP_Client.exe`, verifies the GitHub asset SHA-256 digest and size, waits for active operations to finish, then closes, installs and automatically restarts the application. Cancel skips the update for this launch. Active transfers retain the existing close protection. No previous executable is retained after installation; existing `SFTP_Client.exe.previous` files are removed after replacement. Startup continues normally if the update check fails.
 
 ## Publish a version
 

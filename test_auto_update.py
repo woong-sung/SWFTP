@@ -121,6 +121,7 @@ class UpdateTests(unittest.TestCase):
             target = Path(directory, "client.exe")
             staged = Path(directory, "download.exe")
             target.write_bytes(b"old executable")
+            Path(str(target) + ".previous").write_bytes(b"older executable")
             staged.write_bytes(b"new executable")
             install_on_exit(str(staged), hashlib.sha256(staged.read_bytes()).hexdigest(),
                             executable=str(target), pid=2147483646)
@@ -128,17 +129,18 @@ class UpdateTests(unittest.TestCase):
             while staged.exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
             self.assertEqual(target.read_bytes(), b"new executable")
-            self.assertEqual(Path(str(target) + ".previous").read_bytes(), b"old executable")
+            self.assertFalse(Path(str(target) + ".previous").exists())
             self.assertFalse(staged.exists())
 
-    def test_installer_waits_and_replaces_with_backup(self):
+    def test_installer_waits_and_replaces_without_leaving_backup(self):
         with patch("auto_update.subprocess.Popen") as launch:
             install_on_exit("C:/temp/update.exe", "a" * 64, executable="C:/App/client.exe", pid=123)
         command = launch.call_args.args[0]
         script = base64.b64decode(command[-1]).decode("utf-16le")
         self.assertIn("Wait-Process", script)
         self.assertIn("File]::Replace", script)
-        self.assertIn(".previous", script)
+        self.assertIn("File]::Replace", script)
+        self.assertIn("Remove-Item -LiteralPath ($target + '.previous')", script)
         self.assertLess(script.index("Get-FileHash"), script.index("File]::Replace"))
         self.assertIn("Hidden", command)
         self.assertEqual(launch.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")

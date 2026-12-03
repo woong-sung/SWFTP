@@ -1,9 +1,11 @@
-"""Recursive deletion using file APIs, without following directory symlinks."""
+"""Recursive transfers and deletion using file APIs."""
 
 import os
 import posixpath
 import shutil
 import stat
+import tempfile
+from pathlib import PureWindowsPath
 
 
 def upload_directory(client, source, destination, callback, cancelled):
@@ -54,6 +56,80 @@ def upload_directory(client, source, destination, callback, cancelled):
         callback(completed, total)
     check_cancelled()
     callback(total, total)
+
+
+def validate_download_name(name):
+    if not name or name in (".", "..") or any(c in name for c in "/\\\0"):
+        raise ValueError(f"Invalid local entry name: {name!r}")
+    if os.name == "nt" and (
+        name.endswith((" ", ".")) or PureWindowsPath(name).is_reserved()
+        or any(c in '<>:"|?*' or ord(c) < 32 for c in name)
+    ):
+        raise ValueError(f"Windows cannot use this entry name: {name!r}")
+
+
+def download_directory(client, source, destination, callback, cancelled):
+    """Download a remote tree, preserving empty folders and completed files."""
+    directories = []
+    files = []
+
+    def check_cancelled():
+        if cancelled():
+            raise RuntimeError("Cancelled")
+
+    def scan(remote, local):
+        check_cancelled()
+        directories.append(local)
+        names = set()
+        for entry in client.listdir_attr(remote):
+            check_cancelled()
+            name = entry.filename
+            if name in (".", ".."):
+                continue
+            validate_download_name(name)
+            local_name = os.path.normcase(name)
+            if local_name in names:
+                raise ValueError(f"Conflicting local entry names in {remote}: {name!r}")
+            names.add(local_name)
+            child_remote = posixpath.join(remote, name)
+            child_local = os.path.join(local, name)
+            if stat.S_ISDIR(entry.st_mode):
+                scan(child_remote, child_local)
+            elif stat.S_ISREG(entry.st_mode):
+                files.append((child_remote, child_local, entry.st_size or 0))
+            else:
+                raise ValueError(f"Unsupported remote entry: {child_remote}")
+
+    scan(source, destination)
+    total = sum(size for _, _, size in files)
+    for local in directories:
+        check_cancelled()
+        try:
+            os.mkdir(local)
+        except FileExistsError:
+            if os.path.islink(local) or os.path.isjunction(local) or not os.path.isdir(local):
+                raise
+
+    completed = 0
+    for remote, local, expected in files:
+        check_cancelled()
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(local), delete=False) as output:
+            temporary = output.name
+        try:
+            client.get(remote, temporary,
+                       callback=lambda received, _: callback(completed + received,
+                                                              max(total, completed + received)))
+            check_cancelled()
+            actual = os.path.getsize(temporary)
+            os.replace(temporary, local)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        completed += actual
+        total += actual - expected
+        callback(completed, total)
+    check_cancelled()
+    callback(completed, completed)
 
 
 def delete_local_item(path):

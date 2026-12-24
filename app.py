@@ -4,6 +4,7 @@ import posixpath
 import stat
 import datetime
 import json
+import hashlib
 import shutil
 import tempfile
 from PyQt6.QtWidgets import (
@@ -1135,7 +1136,9 @@ class SFTPClientApp(QMainWindow):
         # File watcher for remote edit-on-save
         self.file_watcher = QFileSystemWatcher(self)
         self.file_watcher.fileChanged.connect(self.on_watched_file_changed)
-        self.watched_files = {}  # local_path -> remote_path
+        self.watched_files = {}  # local_path -> (connection, remote_path)
+        self.remote_edit_directory = None
+        self.remote_edit_downloads = set()
         self.auto_upload_timers = {}
         self.auto_upload_workers = {}
         self.pending_auto_uploads = set()
@@ -1906,6 +1909,15 @@ class SFTPClientApp(QMainWindow):
         self.remote_refresh_btn.setEnabled(False)
         self.ssh_client = None
         self.sftp_client = None
+        self.remote_edit_directory = None
+        self.watched_files.clear()
+        for timer in self.auto_upload_timers.values():
+            timer.stop()
+            timer.deleteLater()
+        self.auto_upload_timers.clear()
+        paths = self.file_watcher.files()
+        if paths:
+            self.file_watcher.removePaths(paths)
         self.remote_navigation_paths.clear()
         self.remote_navigation_index = -1
         self.protocol_combo.setEnabled(True)
@@ -2032,37 +2044,54 @@ class SFTPClientApp(QMainWindow):
             if not self.sftp_client:
                 return
             
-            remote_path = self.current_remote_dir.rstrip('/') + "/" + filename
-            
-            temp_dir = os.path.join(tempfile.gettempdir(), "sftp_client_temp")
+            self.open_remote_file(filename)
+
+    def open_remote_file(self, filename):
+        connection = self.sftp_client
+        remote_path = posixpath.join(self.current_remote_dir, filename)
+        try:
+            validate_download_name(filename)
+            if self.remote_edit_directory is None:
+                temp_root = os.path.join(tempfile.gettempdir(), "sftp_client_temp")
+                os.makedirs(temp_root, exist_ok=True)
+                self.remote_edit_directory = tempfile.mkdtemp(dir=temp_root)
+            path_key = hashlib.sha256(remote_path.encode("utf-8")).hexdigest()
+            temp_dir = os.path.join(self.remote_edit_directory, path_key)
             os.makedirs(temp_dir, exist_ok=True)
-            local_path = os.path.join(temp_dir, filename)
-            
-            self.progress_bar.setValue(0)
-            self.status_bar.showMessage(f"Opening remote file: {filename}...")
-            
-            self.worker = SFTPWorker("download", remotepath=remote_path, localpath=local_path, sftp=self.sftp_client)
-            
-            def on_double_click_download_done(action, path):
-                self.finish_loading(self.sender())
-                if action == "download" and path == local_path:
-                    self.watched_files[local_path] = remote_path
-                    self.file_watcher.addPath(local_path)
-                    
-                    try:
-                        os.startfile(local_path)
-                    except Exception as e:
-                        QMessageBox.warning(self, "Open Error", f"Cannot open file: {e}")
-                    try:
-                        self.worker.finished_signal.disconnect(on_double_click_download_done)
-                    except Exception:
-                        pass
-            
-            self.worker.finished_signal.connect(on_double_click_download_done)
-            self.worker.finished_signal.connect(self.on_worker_done)
-            self.worker.progress_signal.connect(self.update_progress)
-            self.worker.error_signal.connect(self.on_worker_error)
-            self.start_worker(self.worker)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Open Error", f"Cannot prepare file: {error}")
+            return
+
+        local_path = os.path.join(temp_dir, filename)
+        if local_path in self.remote_edit_downloads:
+            return
+        if local_path in self.watched_files and os.path.isfile(local_path):
+            self.open_local_edit_copy(local_path)
+            return
+
+        self.progress_bar.setValue(0)
+        self.status_bar.showMessage(f"Opening remote file: {filename}...")
+        self.remote_edit_downloads.add(local_path)
+        worker = SFTPWorker("download", remotepath=remote_path, localpath=local_path, sftp=connection)
+
+        def on_download_done(action, path):
+            if action == "download" and path == local_path and self.sftp_client is connection:
+                self.watched_files[local_path] = (connection, remote_path)
+                self.file_watcher.addPath(local_path)
+                self.open_local_edit_copy(local_path)
+
+        worker.finished.connect(lambda: self.remote_edit_downloads.discard(local_path))
+        worker.finished_signal.connect(on_download_done)
+        worker.finished_signal.connect(self.on_worker_done)
+        worker.progress_signal.connect(self.update_progress)
+        worker.error_signal.connect(self.on_worker_error)
+        self.start_worker(worker)
+
+    def open_local_edit_copy(self, path):
+        try:
+            os.startfile(path)
+        except OSError as error:
+            QMessageBox.warning(self, "Open Error", f"Cannot open file: {error}")
 
     # --- Drag & Drop Batch Connective Methods ---
     def upload_multiple_files(self, paths, target_dir, delete_source=False):
@@ -2736,12 +2765,13 @@ class SFTPClientApp(QMainWindow):
         if timer:
             timer.deleteLater()
 
-        remote_path = self.watched_files.get(path)
-        if not remote_path:
+        target = self.watched_files.get(path)
+        if target is None:
             return
 
+        connection, remote_path = target
         filename = os.path.basename(path)
-        if not self.sftp_client:
+        if self.sftp_client is not connection:
             self.status_bar.showMessage(f"Failed to auto-upload {filename}: Disconnected")
             return
         if not os.path.isfile(path):
@@ -2755,7 +2785,7 @@ class SFTPClientApp(QMainWindow):
             return
 
         self.file_watcher.addPath(path)
-        worker = SFTPWorker("upload", localpath=path, remotepath=remote_path, sftp=self.sftp_client)
+        worker = SFTPWorker("upload", localpath=path, remotepath=remote_path, sftp=connection)
         self.auto_upload_workers[path] = worker
         worker.progress_signal.connect(
             lambda transferred, total, watched_path=path:
